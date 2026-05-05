@@ -174,6 +174,7 @@ class MinerState:
     accepted: int = 0
     rejected: int = 0
     hashes_done: int = 0
+    hashes_14_zero: int = 0
     start_time: float = field(default_factory=time.time)
     last_error: str = ""
     share_log: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
@@ -200,6 +201,12 @@ class StratumV2Miner:
         self.work_q: asyncio.Queue[MiningJob] = asyncio.Queue()
         self.pending_handlers: Dict[int, Callable[[Dict[str, Any]], asyncio.Future[Any] | None]] = {}
         self.extranonce = secrets.token_bytes(8)
+        self.analysis = {
+            "missing_noise_handshake": True,
+            "missing_coinbase_template_validation": True,
+            "missing_pool_job_negotiation_fallback": True,
+            "missing_persistent_share_store": True,
+        }
 
     async def run(self) -> None:
         api_task = asyncio.create_task(self.run_api())
@@ -232,6 +239,7 @@ class StratumV2Miner:
                 await asyncio.sleep(2)
 
     async def setup_connection(self) -> None:
+        logging.debug("Analyse mineur: %s", json.dumps(self.analysis, ensure_ascii=False))
         payload = {
             "protocol": "mining",
             "min_version": 2,
@@ -266,6 +274,7 @@ class StratumV2Miner:
     async def handle_frame(self, frame: Sv2Frame) -> None:
         data = Sv2Codec.decode_payload(frame.payload)
         msg_type = frame.msg_type
+        logging.debug("Frame RX type=%s channel=%s payload=%s", msg_type, frame.channel_id, data)
 
         if msg_type == Sv2MessageType.SETUP_CONNECTION_SUCCESS:
             self.state.authorized = True
@@ -319,6 +328,7 @@ class StratumV2Miner:
     async def send(self, msg_type: int, channel_id: int, payload_obj: Dict[str, Any], extension_type: int = 0) -> None:
         if not self.writer:
             return
+        logging.debug("Frame TX type=%s channel=%s payload=%s", msg_type, channel_id, payload_obj)
         payload = Sv2Codec.encode_payload(payload_obj)
         frame = Sv2Frame(extension_type=extension_type, msg_type=msg_type, channel_id=channel_id, payload=payload)
         self.writer.write(frame.encode())
@@ -333,8 +343,10 @@ class StratumV2Miner:
 
     async def run_worker(self, wid: int) -> None:
         rng = secrets.SystemRandom()
+        logging.info("Worker %s démarré", wid)
         while True:
             job = await self.work_q.get()
+            logging.info("Worker %s job=%s channel=%s nbits=%s", wid, job.job_id, job.channel_id, hex(job.nbits))
             target = self.state.target or compact_to_target(job.nbits)
             extranonce2 = rng.getrandbits(job.extranonce_size * 8).to_bytes(job.extranonce_size, "big")
             merkle_root = self.build_merkle_root(job, extranonce2)
@@ -345,12 +357,42 @@ class StratumV2Miner:
                 header = job.build_header(merkle_root, nonce=nonce, ntime=ntime)
                 h = sha256d(header)
                 self.state.hashes_done += 1
+                hash_be = h[::-1].hex()
+                if hash_be.startswith("00000000000000"):
+                    self.state.hashes_14_zero += 1
+                    logging.info(
+                        "HASH_14_ZERO worker=%s job=%s nonce=%s ntime=%s hash=%s",
+                        wid,
+                        job.job_id,
+                        nonce,
+                        ntime,
+                        hash_be,
+                    )
                 if uint256_from_hash_le(h) <= target:
                     await self.submit_share(job, nonce, ntime, extranonce2, h)
+                if self.state.hashes_done % 100000 == 0:
+                    logging.info(
+                        "Progress worker=%s total_hashes=%s hashrate=%.2fH/s found_14_zero=%s submitted=%s accepted=%s rejected=%s",
+                        wid,
+                        self.state.hashes_done,
+                        self.state.hash_rate,
+                        self.state.hashes_14_zero,
+                        self.state.submitted,
+                        self.state.accepted,
+                        self.state.rejected,
+                    )
             await asyncio.sleep(0)
 
     async def submit_share(self, job: MiningJob, nonce: int, ntime: int, extranonce2: bytes, share_hash: bytes) -> None:
         self.state.submitted += 1
+        logging.info(
+            "Share trouvée job=%s channel=%s nonce=%s ntime=%s hash=%s",
+            job.job_id,
+            job.channel_id,
+            nonce,
+            ntime,
+            share_hash[::-1].hex(),
+        )
         self.state.share_log.appendleft(
             {
                 "job_id": job.job_id,
@@ -396,6 +438,7 @@ class StratumV2Miner:
         body = {
             "hashrate_hs": self.state.hash_rate,
             "hashes_done": self.state.hashes_done,
+            "hashes_14_zero": self.state.hashes_14_zero,
             "submitted": self.state.submitted,
             "accepted": self.state.accepted,
             "rejected": self.state.rejected,
@@ -422,6 +465,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--api-port", type=int, default=8080)
     p.add_argument("--log-level", default="INFO")
+    p.add_argument("--analysis", action="store_true", help="Affiche une analyse de complétude mineur et quitte")
     return p.parse_args()
 
 
@@ -429,6 +473,14 @@ async def amain() -> None:
     args = parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
     miner = StratumV2Miner(args.host, args.port, args.pubkey, args.worker, args.workers, args.api_port)
+
+    if args.analysis:
+        print("Analyse de complétude du miner SHA256d/SV2:")
+        for k, v in miner.analysis.items():
+            print(f"- {k}: {'MANQUANT' if v else 'OK'}")
+        print("- hash_14_zero_tracking: OK")
+        print("- structured_verbose_logs: OK")
+        return
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

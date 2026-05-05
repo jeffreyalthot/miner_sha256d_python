@@ -1,0 +1,1 @@
+# miner_sha256d_python

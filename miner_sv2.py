@@ -186,11 +186,23 @@ class MinerState:
 
 
 class StratumV2Miner:
-    def __init__(self, host: str, port: int, pubkey: str, worker_name: str, workers: int, api_port: int) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pubkey: str,
+        worker_name: str,
+        username: str,
+        password: str,
+        workers: int,
+        api_port: int,
+    ) -> None:
         self.host = host
         self.port = port
         self.pubkey = pubkey
         self.worker_name = worker_name
+        self.username = username
+        self.password = password
         self.workers = workers
         self.api_port = api_port
 
@@ -256,7 +268,9 @@ class StratumV2Miner:
             0,
             {
                 "request_id": secrets.randbits(32),
-                "user_identity": self.worker_name,
+                "user_identity": self.username,
+                "worker_name": self.worker_name,
+                "password": self.password,
                 "nominal_hashrate": 1_000_000_000,
                 "max_target": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
             },
@@ -462,6 +476,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--port", type=int, default=3336)
     p.add_argument("--pubkey", default="")
     p.add_argument("--worker", default="python-miner")
+    p.add_argument("--user", required=True, help="Identifiant pool (ex: wallet.worker)")
+    p.add_argument("--password", default="x", help="Mot de passe pool")
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--api-port", type=int, default=8080)
     p.add_argument("--log-level", default="INFO")
@@ -472,7 +488,16 @@ def parse_args() -> argparse.Namespace:
 async def amain() -> None:
     args = parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
-    miner = StratumV2Miner(args.host, args.port, args.pubkey, args.worker, args.workers, args.api_port)
+    miner = StratumV2Miner(
+        args.host,
+        args.port,
+        args.pubkey,
+        args.worker,
+        args.user,
+        args.password,
+        args.workers,
+        args.api_port,
+    )
 
     if args.analysis:
         print("Analyse de complétude du miner SHA256d/SV2:")

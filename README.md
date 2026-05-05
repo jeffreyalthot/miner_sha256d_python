@@ -13,7 +13,7 @@ pip install aiohttp
 ## Exécution
 
 ```bash
-python miner_sv2.py --host pool.example.com --port 3336 --worker rig01 --workers 4 --api-port 8080
+python miner_sv2.py --host pool.example.com --port 3336 --user wallet.worker01 --password x --worker rig01 --workers 4 --api-port 8080
 ```
 
 ## API HTTP
